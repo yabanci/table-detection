@@ -1,4 +1,6 @@
 opencv-python>=4.8.0
 numpy>=1.24.0
 pandas>=2.0.0
-ultralytics>=8.0.0   # YOLOv8; comment out to use MOG2 fallback
+ultralytics>=8.0.0   # YOLOv8n + ByteTrack; comment out to use MOG2 fallback
+altair>=5.0.0        # timeline chart in Streamlit
+streamlit>=1.35.0    # dashboard UI

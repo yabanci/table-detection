@@ -1,7 +1,8 @@
-# Table Cleaning Detection — Prototype
+# Table Cleaning Detection
 
-Detects whether a restaurant table is **empty** or **occupied** in a video
-and reports how long it takes for the next person to approach after guests leave.
+Detects whether restaurant tables are **empty** or **occupied** from a
+surveillance video and reports how long it takes for the next person
+to approach after guests leave.
 
 ---
 
@@ -9,12 +10,42 @@ and reports how long it takes for the next person to approach after guests leave
 
 ```bash
 pip install -r requirements.txt
+
+# Interactive ROI selection (single table)
 python main.py --video video1.mp4
+
+# Multiple tables via inline args
+python main.py --video video1.mp4 \
+    --roi "Table 1:420,310,180,120" \
+    --roi "Table 2:650,290,170,130"
+
+# Multiple tables via JSON config
+python main.py --video video1.mp4 --config tables_example.json --headless
+
+# Streamlit dashboard
+streamlit run streamlit_app.py
 ```
 
-On first run **YOLOv8n** weights (~6 MB) are downloaded automatically by
-Ultralytics.  If `ultralytics` is not installed the script falls back to
-**MOG2** background subtraction (no extra downloads needed, but less accurate).
+On first run, **YOLOv8n** weights (~6 MB) are downloaded automatically.
+If `ultralytics` is not installed, the script falls back to **MOG2**
+background subtraction (no extra downloads, lower accuracy).
+
+---
+
+## Architecture
+
+```
+pipeline.py          Core logic (shared by CLI and UI)
+├── PersonDetector   YOLOv8n + ByteTrack  /  MOG2 fallback
+├── TableZone        Per-table state + dwell tracking
+├── TableStateMachine  Debounced empty ↔ occupied FSM
+├── VideoProcessor   Frame loop, annotation, heatmap accumulation
+└── compute_stats    Delay + dwell analytics
+
+main.py              CLI entry point
+streamlit_app.py     Browser UI (upload → define zones → run → results)
+tables_example.json  Sample multi-table config
+```
 
 ---
 
@@ -22,63 +53,65 @@ Ultralytics.  If `ultralytics` is not installed the script falls back to
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--video` | *(required)* | Path to input video |
-| `--output` | `output.mp4` | Path for annotated video |
-| `--roi` | *(interactive)* | `x,y,w,h` of the table zone; skip the GUI selector |
-| `--headless` | off | Run without preview window (CI / remote servers) |
+| `--video` | *(required)* | Input video path |
+| `--output` | `output.mp4` | Annotated output video |
+| `--roi` | *(interactive)* | `"Name:x,y,w,h"` — repeatable |
+| `--config` | — | JSON file with table zones |
+| `--headless` | off | No preview window |
 | `--conf` | `0.4` | YOLO confidence threshold |
-| `--iou` | `0.15` | Min overlap fraction (detection box ∩ ROI / ROI area) |
-| `--min-secs` | `1.5` | Debounce: seconds a state must hold before it is recorded |
-
-### Example with fixed ROI (no GUI)
-
-```bash
-python main.py --video video1.mp4 \
-               --roi 420,310,180,120 \
-               --headless \
-               --output result.mp4
-```
+| `--iou` | `0.15` | Min overlap fraction (box ∩ ROI / ROI area) |
+| `--min-secs` | `1.5` | Debounce: seconds a state must hold to register |
 
 ---
 
 ## How it works
 
-### 1. Person detection
+### 1. Detection & tracking
 
-**Primary** — YOLOv8n (`ultralytics`):
-COCO class 0 ("person") detections above `--conf` threshold.
+**Primary — YOLOv8n + ByteTrack** (`ultralytics`):
+- COCO class 0 ("person") detections above `--conf`.
+- `model.track(persist=True)` assigns stable track IDs across frames
+  via ByteTrack — prevents a walking bystander from counting as
+  "someone at the table" when only their foot briefly overlaps the zone.
 
-**Fallback** — MOG2 (`cv2.createBackgroundSubtractorMOG2`):
-Foreground blobs larger than 2 000 px² are treated as "people".
-Accuracy is lower but requires no additional downloads.
+**Fallback — MOG2** (`cv2.createBackgroundSubtractorMOG2`):
+- Foreground blobs > 2 000 px² are treated as persons.
+- No track IDs → dwell time stats are unavailable.
 
-### 2. Table zone (ROI)
+### 2. Zone occupancy
 
-A single rectangular ROI is chosen **once** — either interactively via
-`cv2.selectROI` or via `--roi x,y,w,h`.
+A person is counted **in a zone** when the intersection of their
+bounding box with the ROI covers ≥ `--iou` of the ROI area (default 15%).
+This asymmetric overlap handles tall people whose box extends above the
+table zone.
 
-A person is considered **in the zone** when the intersection of their
-detection bounding box with the ROI covers ≥ `--iou` of the ROI area.
-
-### 3. State machine
-
-Two states: **empty** / **occupied**.
-A debounce of `--min-secs` (default 1.5 s) prevents single-frame noise
-from generating spurious events.
+### 3. Debounced state machine
 
 ```
-empty ──(person appears, holds ≥ 1.5 s)──► occupied
-occupied ──(no person, holds ≥ 1.5 s)────► empty
+empty ──(person present ≥ min_secs)──► occupied
+occupied ──(no person ≥ min_secs)────► empty
 ```
 
-### 4. Analytics
+The `min_secs` debounce suppresses flicker from momentary occlusions or
+detection misses.
 
-Every confirmed state transition is stored in a Pandas DataFrame with
-columns `frame`, `timestamp`, `event`.
+### 4. Dwell tracking (ByteTrack only)
 
-For every **empty → occupied** pair the gap (seconds) is measured.
-Aggregate statistics (mean / median / min / max) are printed to the
-console and saved to `<output>.txt`.
+Each track ID is timestamped when it enters / leaves a zone.
+Exit events are stored as `event = "dwell"` with a `duration_sec` field,
+giving per-person stay duration independent of table state.
+
+### 5. Analytics
+
+For every **empty → occupied** transition the gap (seconds) is measured.
+The report includes: transitions count, mean / median / min / max delay,
+and mean dwell time per person.
+
+### 6. Heatmap
+
+A float32 accumulator is incremented inside every detection bounding box
+each frame.  After processing it is normalised and colourised with
+`cv2.COLORMAP_JET` → `output_heatmap.jpg`.
 
 ---
 
@@ -86,30 +119,35 @@ console and saved to `<output>.txt`.
 
 | File | Contents |
 |------|----------|
-| `output.mp4` | Input video with ROI box (green = empty, red = occupied) and person bounding boxes |
-| `output.csv` | Event log: frame index, timestamp, event name |
-| `output.txt` | Plain-text report with statistics |
+| `output.mp4` | Annotated video — ROI box (green = empty, red = occupied), person boxes with track IDs |
+| `output.csv` | Full event log: table, frame, timestamp_sec, event, duration_sec (dwell rows) |
+| `output.txt` | Plain-text statistics report |
+| `output_heatmap.jpg` | Person presence density map |
 
 ---
 
-## ROI visualisation
+## Streamlit dashboard
 
-The table zone rectangle changes colour by state:
+```bash
+streamlit run streamlit_app.py
+```
 
-| Colour | State |
-|--------|-------|
-| 🟢 Green | Empty — ready to be cleaned or re-used |
-| 🔴 Red | Occupied — guest present |
+Features:
+- Upload any video from the browser
+- First-frame preview with ROI overlay for coordinate reference
+- Add / remove table zones dynamically
+- Import / export zone config as JSON
+- Live progress bar during processing
+- Results: stats table, Altair timeline chart, dwell table, heatmap
+- One-click download for video, CSV, heatmap
 
 ---
 
-## Typical result (example)
-
-> Filled in after running against the actual video.
+## Typical result (fill in after running)
 
 ```
 Input video : video1.mp4
-ROI         : x=420  y=310  w=180  h=120
+ROI         : Table 1 — x=420  y=310  w=180  h=120
 
 Delay statistics (empty → next person):
   transitions           8
@@ -117,18 +155,21 @@ Delay statistics (empty → next person):
   median_delay_sec      42.15
   min_delay_sec         18.60
   max_delay_sec         94.10
+  mean_dwell_sec        14.20
 ```
 
 ---
 
 ## Known limitations
 
-* Only **one** table is tracked per run.
-* MOG2 fallback cannot distinguish a waiter from a guest.
-* Heavily occluded persons (e.g. someone walking past the camera close-up)
-  may briefly trigger a false "occupied" event; the debounce reduces but
-  does not eliminate this.
-* Camera must be stationary; a moving or shaking camera breaks MOG2.
+- MOG2 cannot distinguish waiters from guests; ByteTrack cannot either
+  without fine-tuning on uniform classification.
+- Camera must be stationary (moving camera breaks MOG2; YOLO still works
+  but ROI coordinates become incorrect).
+- The `avc1` codec is tried first for browser compatibility; falls back
+  to `mp4v` if unavailable.
+- Heavily occluded persons may miss detection frames; the debounce
+  reduces but does not eliminate false `empty` pulses.
 
 ---
 
@@ -138,5 +179,7 @@ Delay statistics (empty → next person):
 opencv-python >= 4.8
 numpy         >= 1.24
 pandas        >= 2.0
-ultralytics   >= 8.0   # optional — comment out in requirements.txt to use MOG2
+ultralytics   >= 8.0    # optional — comment out to use MOG2
+altair        >= 5.0    # Streamlit timeline chart
+streamlit     >= 1.35
 ```
